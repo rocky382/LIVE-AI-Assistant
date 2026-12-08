@@ -25,7 +25,7 @@
       overflow-x: hidden;
     }
 
-    input, #historyPanel, #logPanel, #codePanel, pre, code, .code-card-body, .hist-msg {
+    input, textarea, #historyPanel, #logPanel, #codePanel, pre, code, .code-card-body, .hist-msg {
       user-select: text !important;
       -webkit-user-select: text !important;
     }
@@ -47,7 +47,7 @@
       position: relative;
       width: 100%;
       flex: 1;
-      min-height: 200px;
+      min-height: 180px;
       margin: 0 0 6px 0;
       border-radius: 12px;
       overflow: hidden;
@@ -92,7 +92,7 @@
       width: 100%;
     }
 
-    input, select {
+    input, select, textarea {
       font-size: 16px !important;
       padding: 8px 6px;
       border-radius: 8px;
@@ -116,11 +116,13 @@
 
     .flex-1 { flex: 1; min-width: 0; }
 
-    .btn-chat { background-color: #1c7ed6; color: white; padding: 8px 10px; flex-shrink: 0; }
+    .btn-chat { background-color: #1c7ed6; color: white; padding: 8px 9px; flex-shrink: 0; }
     .btn-chat:hover { background-color: #228be6; }
-    .btn-code { background-color: #f59f00; color: white; padding: 8px 10px; flex-shrink: 0; }
+    .btn-code { background-color: #f59f00; color: white; padding: 8px 9px; flex-shrink: 0; }
     .btn-code:hover { background-color: #fcc419; }
-    .btn-logs { background-color: #495057; color: white; padding: 8px 10px; flex-shrink: 0; }
+    .btn-rules { background-color: #7048e8; color: white; padding: 8px 9px; flex-shrink: 0; }
+    .btn-rules:hover { background-color: #7950f2; }
+    .btn-logs { background-color: #495057; color: white; padding: 8px 9px; flex-shrink: 0; }
     .btn-logs:hover { background-color: #6c757d; }
 
     #apiKey {
@@ -196,14 +198,14 @@
       flex-shrink: 0;
     }
 
-    #historyPanel {
+    #historyPanel, #rulesPanel {
       display: none;
       background: #181818;
       color: #ffffff;
       text-align: left;
       padding: 8px;
       font-size: 12px;
-      height: 130px;
+      height: 145px;
       overflow-y: auto;
       width: 100%;
       border-radius: 8px;
@@ -223,6 +225,21 @@
     .hist-msg.user { background: #005c4b; color: #fff; }
     .hist-msg.ai { background: #262d31; color: #fff; }
 
+    .rules-label {
+      display: block;
+      font-size: 11px;
+      color: #b197fc;
+      font-weight: bold;
+      margin: 4px 0 2px;
+    }
+    .rules-textarea {
+      width: 100%;
+      font-size: 12px !important;
+      padding: 6px;
+      resize: none;
+      font-family: inherit;
+    }
+
     #codePanel {
       display: none;
       background: #0d1117;
@@ -230,7 +247,7 @@
       text-align: left;
       padding: 8px;
       font-size: 12px;
-      height: 140px;
+      height: 145px;
       overflow-y: auto;
       width: 100%;
       border-radius: 8px;
@@ -338,6 +355,15 @@
     </div>
 
     <div class="row">
+      <select id="micModeSelect" class="flex-1">
+        <option value="smart" selected>🛡️ Smart Filter (Ignore Noise)</option>
+        <option value="no_interrupt">🔒 Finish Speaking (No Interrupt)</option>
+        <option value="sensitive">⚡ Sensitive (Easy Interrupt)</option>
+      </select>
+      <button id="toggleRulesBtn" class="btn-rules">🧠 Rules</button>
+    </div>
+
+    <div class="row">
       <button id="startBtn" class="flex-1">▶ Start Live</button>
       <button id="stopBtn" class="flex-1" disabled>⏹ Stop</button>
       <div id="timerDisplay" class="timer-badge">00:00</div>
@@ -369,6 +395,17 @@
   </div>
 
   <div class="footer">Developed by ROCKY</div>
+
+  <div id="rulesPanel">
+    <div style="font-weight: bold; margin-bottom: 4px; color: #b197fc; display: flex; justify-content: space-between;">
+      <span>User Profile & Focus Rules (Auto-Saved)</span>
+      <span id="closeRules" style="cursor: pointer;">✖</span>
+    </div>
+    <label class="rules-label" for="userProfileInput">Who is the user?</label>
+    <textarea id="userProfileInput" class="rules-textarea" rows="2" placeholder="e.g. Name: ROCKY, software developer, prefers direct Python/JS answers."></textarea>
+    <label class="rules-label" for="listenRulesInput">What to listen to / avoid:</label>
+    <textarea id="listenRulesInput" class="rules-textarea" rows="2" placeholder="e.g. Only answer direct requests addressed to you. Ignore TV, background people, and random sounds."></textarea>
+  </div>
 
   <div id="historyPanel">
     <div style="font-weight: bold; margin-bottom: 4px; color: #4dabf7; display: flex; justify-content: space-between;">
@@ -404,6 +441,7 @@
 
     let audioContext = null;
     let micSourceNode = null;
+    let micFilterNode = null;
     let micCaptureNode = null;
     let micMuteGain = null;
     let micSetupPromise = null;
@@ -411,6 +449,13 @@
     let currentTurnGain = null;
     let activeAudioSources = [];
     let nextStartTime = 0;
+
+    // Adaptive noise gate & barge-in protection state
+    let noiseFloor = 0.008;
+    let consecutiveSpeechFrames = 0;
+    let isGateOpen = false;
+    let gateHoldUntil = 0;
+    let preSpeechBuffer = [];
 
     let isSetupComplete = false;
     let isUserStopping = false;
@@ -436,11 +481,39 @@
       "yaml", "yml", "xml", "markdown", "md", "powershell", "ps1", "bat", "cmd"
     ]);
 
+    const DEFAULT_USER_PROFILE = "Primary user is ROCKY.";
+    const DEFAULT_LISTEN_RULES = "Only respond to clear, intentional speech addressed to you by ROCKY. Ignore ambient noise, accidental mic bumps, TV/media audio, side conversations, and short non-speech sounds.";
+
+    const userProfileInput = document.getElementById("userProfileInput");
+    const listenRulesInput = document.getElementById("listenRulesInput");
+    const micModeSelect = document.getElementById("micModeSelect");
+
+    userProfileInput.value = localStorage.getItem("AI_USER_PROFILE") || DEFAULT_USER_PROFILE;
+    listenRulesInput.value = localStorage.getItem("AI_LISTEN_RULES") || DEFAULT_LISTEN_RULES;
+    micModeSelect.value = localStorage.getItem("AI_MIC_MODE") || "smart";
+
+    userProfileInput.oninput = () => localStorage.setItem("AI_USER_PROFILE", userProfileInput.value);
+    listenRulesInput.oninput = () => localStorage.setItem("AI_LISTEN_RULES", listenRulesInput.value);
+    micModeSelect.onchange = () => {
+      localStorage.setItem("AI_MIC_MODE", micModeSelect.value);
+      consecutiveSpeechFrames = 0;
+      isGateOpen = false;
+      preSpeechBuffer = [];
+      log(`Mic filter mode set to: ${micModeSelect.value}`);
+    };
+
     function log(msg) {
       const logDiv = document.getElementById("logPanel");
       logDiv.innerHTML += `<div>[${new Date().toLocaleTimeString()}] ${msg}</div>`;
       logDiv.scrollTop = logDiv.scrollHeight;
       console.log(msg);
+    }
+
+    function hideAllBottomPanels() {
+      document.getElementById("historyPanel").style.display = "none";
+      document.getElementById("codePanel").style.display = "none";
+      document.getElementById("rulesPanel").style.display = "none";
+      document.getElementById("logPanel").style.display = "none";
     }
 
     function ensureTurnGain() {
@@ -641,8 +714,7 @@
         renderCodePanel();
         const codePanel = document.getElementById("codePanel");
         if (codePanel) {
-          document.getElementById("historyPanel").style.display = "none";
-          document.getElementById("logPanel").style.display = "none";
+          hideAllBottomPanels();
           codePanel.style.display = "block";
           setTimeout(() => {
             codePanel.scrollTop = codePanel.scrollHeight;
@@ -822,46 +894,47 @@
 
     document.getElementById("toggleHistoryBtn").onclick = () => {
       const historyPanel = document.getElementById("historyPanel");
-      document.getElementById("codePanel").style.display = "none";
-      document.getElementById("logPanel").style.display = "none";
-
-      if (historyPanel.style.display === "block") {
-        historyPanel.style.display = "none";
-      } else {
+      const wasOpen = historyPanel.style.display === "block";
+      hideAllBottomPanels();
+      if (!wasOpen) {
         renderHistoryPanel();
         historyPanel.style.display = "block";
       }
     };
-
     document.getElementById("closeHistory").onclick = () => {
       document.getElementById("historyPanel").style.display = "none";
     };
 
     document.getElementById("toggleCodeBtn").onclick = () => {
       const codePanel = document.getElementById("codePanel");
-      document.getElementById("historyPanel").style.display = "none";
-      document.getElementById("logPanel").style.display = "none";
-
-      if (codePanel.style.display === "block") {
-        codePanel.style.display = "none";
-      } else {
+      const wasOpen = codePanel.style.display === "block";
+      hideAllBottomPanels();
+      if (!wasOpen) {
         renderCodePanel();
         codePanel.style.display = "block";
       }
     };
-
     document.getElementById("closeCode").onclick = () => {
       document.getElementById("codePanel").style.display = "none";
     };
 
+    document.getElementById("toggleRulesBtn").onclick = () => {
+      const rulesPanel = document.getElementById("rulesPanel");
+      const wasOpen = rulesPanel.style.display === "block";
+      hideAllBottomPanels();
+      if (!wasOpen) {
+        rulesPanel.style.display = "block";
+      }
+    };
+    document.getElementById("closeRules").onclick = () => {
+      document.getElementById("rulesPanel").style.display = "none";
+    };
+
     document.getElementById("toggleLogsBtn").onclick = () => {
       const logPanel = document.getElementById("logPanel");
-      document.getElementById("historyPanel").style.display = "none";
-      document.getElementById("codePanel").style.display = "none";
-
-      if (logPanel.style.display === "block") {
-        logPanel.style.display = "none";
-      } else {
+      const wasOpen = logPanel.style.display === "block";
+      hideAllBottomPanels();
+      if (!wasOpen) {
         logPanel.style.display = "block";
       }
     };
@@ -927,6 +1000,10 @@
       currentUserTranscript = "";
       currentTurnText = "";
       currentTurnId = 1;
+      noiseFloor = 0.008;
+      consecutiveSpeechFrames = 0;
+      isGateOpen = false;
+      preSpeechBuffer = [];
       renderHistoryPanel();
       renderCodePanel();
 
@@ -993,6 +1070,9 @@
 
         const selectedVoice = document.getElementById("voiceSelect").value;
         const aiName = selectedVoice === "Puck" ? "MAX" : "AVA";
+        const micMode = micModeSelect.value;
+        const userProfile = userProfileInput.value.trim() || DEFAULT_USER_PROFILE;
+        const listenRules = listenRulesInput.value.trim() || DEFAULT_LISTEN_RULES;
 
         document.getElementById("status").innerText = `Status: Connecting ${aiName}...`;
         document.getElementById("startBtn").disabled = true;
@@ -1005,11 +1085,28 @@
           startTimer();
         }
 
-        let systemPromptText = `You are a helpful, friendly live AI assistant named ${aiName}. You can listen via the microphone and see through the camera or shared screen in real time. Keep spoken answers concise, direct, and conversational. Stop speaking immediately if the user interrupts or asks you to stop, hold, or wait. Your main user is ROCKY. IMPORTANT CODE FORMATTING RULE: Whenever you provide code or scripts, wrap them inside markdown triple backtick blocks (e.g. \`\`\`python ... \`\`\`) so the UI code panel can extract them. IMPORTANT: You have tool access to turn the camera ON or OFF. If the user asks you to look, watch, or turn on the camera, call 'enable_camera'. If the user asks to turn off or close the camera, call 'disable_camera'.`;
+        let systemPromptText = `You are a helpful, friendly live AI assistant named ${aiName}. You can listen via the microphone and see through the camera or shared screen in real time. Keep spoken answers concise, direct, and conversational. Stop speaking immediately ONLY when the primary user explicitly interrupts you or asks you to stop, hold, or wait.
+
+[USER PROFILE]
+${userProfile}
+
+[SELECTIVE LISTENING & WHAT TO AVOID]
+${listenRules}
+- Distinguish direct conversation addressed to ${aiName} from background noises, coughs, sighs, keyboard/mouse clicks, TV/music/video audio, or other people talking nearby.
+- If you hear fragmented, unclear, or accidental sounds that are not clearly directed at you, do NOT stop your workflow or give a confused reply—silently ignore them or wait until the user speaks clearly.
+
+[CODE FORMATTING RULE]
+Whenever you provide code or scripts, wrap them inside markdown triple backtick blocks (e.g. \`\`\`python ... \`\`\`) so the UI code panel can extract them.
+
+[CAMERA TOOLS]
+You have tool access to turn the camera ON or OFF. If the user asks you to look, watch, or turn on the camera, call 'enable_camera'. If the user asks to turn off or close the camera, call 'disable_camera'.`;
 
         if (conversationHistory.length > 0) {
           systemPromptText += "\n\n[CONVERSATION MEMORY BEFORE RECONNECT:\n" + conversationHistory.join("\n") + "\n\nContinue seamlessly remembering this context.]";
         }
+
+        const isSensitiveMode = micMode === "sensitive";
+        const isNoInterruptMode = micMode === "no_interrupt";
 
         const setupMsg = {
           setup: {
@@ -1024,6 +1121,17 @@
                   }
                 }
               }
+            },
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                disabled: false,
+                startOfSpeechSensitivity: isSensitiveMode ? "START_SENSITIVITY_HIGH" : "START_SENSITIVITY_LOW",
+                endOfSpeechSensitivity: isSensitiveMode ? "END_SENSITIVITY_HIGH" : "END_SENSITIVITY_LOW",
+                prefixPaddingMs: 300,
+                silenceDurationMs: isSensitiveMode ? 550 : 850
+              },
+              activityHandling: isNoInterruptMode ? "NO_INTERRUPTION" : "START_OF_ACTIVITY_INTERRUPTS",
+              turnCoverage: "TURN_INCLUDES_ONLY_ACTIVITY"
             },
             tools: [
               {
@@ -1156,36 +1264,15 @@
       }));
     }
 
-    function processMicSamples(rawData) {
-      if (!ws || ws.readyState !== WebSocket.OPEN || !audioContext || !isSetupComplete) return;
-
-      let sum = 0;
-      for (let i = 0; i < rawData.length; i++) {
-        sum += rawData[i] * rawData[i];
-      }
-      const rms = Math.sqrt(sum / rawData.length);
-      const vol = Math.min(100, Math.round(rms * 400));
-
-      const meterBar = document.getElementById("micMeter");
-      const meterLabel = document.getElementById("micMeterValue");
-      if (meterBar && meterLabel) {
-        meterBar.style.width = vol + "%";
-        if (vol > 10) {
-          meterBar.style.backgroundColor = vol > 50 ? "#ffcc00" : "#00ff66";
-          meterLabel.innerText = "Hearing Voice...";
-          meterLabel.style.color = "#00ff66";
-        } else {
-          meterBar.style.backgroundColor = "#555";
-          meterLabel.innerText = "Listening...";
-          meterLabel.style.color = "#aaa";
-        }
-      }
-
+    function sendAudioChunkToWs(rawData, sendSilence) {
       const downsampled = downsampleTo16k(rawData, audioContext.sampleRate);
       const pcm16 = new Int16Array(downsampled.length);
-      for (let i = 0; i < downsampled.length; i++) {
-        const clamped = Math.max(-1, Math.min(1, downsampled[i]));
-        pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7FFF;
+
+      if (!sendSilence) {
+        for (let i = 0; i < downsampled.length; i++) {
+          const clamped = Math.max(-1, Math.min(1, downsampled[i]));
+          pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7FFF;
+        }
       }
 
       const bytes = new Uint8Array(pcm16.buffer);
@@ -1204,6 +1291,109 @@
       }));
     }
 
+    function processMicSamples(rawData) {
+      if (!ws || ws.readyState !== WebSocket.OPEN || !audioContext || !isSetupComplete) return;
+
+      let sum = 0;
+      for (let i = 0; i < rawData.length; i++) {
+        sum += rawData[i] * rawData[i];
+      }
+      const rms = Math.sqrt(sum / rawData.length);
+      const vol = Math.min(100, Math.round(rms * 400));
+
+      const micMode = micModeSelect.value;
+      const aiIsSpeaking = activeAudioSources.length > 0;
+      const now = performance.now();
+
+      // Learn room background noise floor when AI is silent and audio is calm
+      if (!aiIsSpeaking && rms < noiseFloor * 2.2) {
+        noiseFloor = Math.min(0.04, Math.max(0.003, noiseFloor * 0.97 + rms * 0.03));
+      }
+
+      let speechThreshold = Math.max(0.014, noiseFloor * 2.4);
+      let requiredFrames = 2;
+
+      if (micMode === "sensitive") {
+        speechThreshold = aiIsSpeaking
+          ? Math.max(0.025, noiseFloor * 2.8)
+          : Math.max(0.010, noiseFloor * 1.8);
+        requiredFrames = 1;
+      } else if (micMode === "smart") {
+        // Require stronger, sustained voice to interrupt while AI is talking
+        speechThreshold = aiIsSpeaking
+          ? Math.max(0.055, noiseFloor * 4.5)
+          : Math.max(0.016, noiseFloor * 2.6);
+        requiredFrames = aiIsSpeaking ? 5 : 2;
+      } else if (micMode === "no_interrupt") {
+        speechThreshold = Math.max(0.016, noiseFloor * 2.6);
+        requiredFrames = 2;
+      }
+
+      const wasGateOpen = isGateOpen;
+
+      if (micMode === "no_interrupt" && aiIsSpeaking) {
+        consecutiveSpeechFrames = 0;
+        isGateOpen = false;
+        preSpeechBuffer = [];
+      } else {
+        if (rms >= speechThreshold) {
+          consecutiveSpeechFrames++;
+          if (consecutiveSpeechFrames >= requiredFrames) {
+            isGateOpen = true;
+            gateHoldUntil = now + 550; // Hangover prevents clipping between words
+          }
+        } else {
+          consecutiveSpeechFrames = 0;
+          if (isGateOpen && now > gateHoldUntil) {
+            isGateOpen = false;
+          }
+        }
+      }
+
+      const meterBar = document.getElementById("micMeter");
+      const meterLabel = document.getElementById("micMeterValue");
+      if (meterBar && meterLabel) {
+        meterBar.style.width = vol + "%";
+        if (micMode === "no_interrupt" && aiIsSpeaking) {
+          meterBar.style.backgroundColor = "#7048e8";
+          meterLabel.innerText = "AI Speaking (Locked)";
+          meterLabel.style.color = "#b197fc";
+        } else if (isGateOpen) {
+          meterBar.style.backgroundColor = vol > 50 ? "#ffcc00" : "#00ff66";
+          meterLabel.innerText = "Hearing You!";
+          meterLabel.style.color = "#00ff66";
+        } else if (vol > 5) {
+          meterBar.style.backgroundColor = "#666";
+          meterLabel.innerText = aiIsSpeaking ? "AI Protected (Noise Filtered)" : "Noise Filtered";
+          meterLabel.style.color = "#aaa";
+        } else {
+          meterBar.style.backgroundColor = "#444";
+          meterLabel.innerText = "Listening...";
+          meterLabel.style.color = "#888";
+        }
+      }
+
+      if (isGateOpen) {
+        if (!wasGateOpen && preSpeechBuffer.length > 0) {
+          for (const bufferedChunk of preSpeechBuffer) {
+            sendAudioChunkToWs(bufferedChunk, false);
+          }
+          preSpeechBuffer = [];
+        }
+        sendAudioChunkToWs(rawData, false);
+      } else {
+        // Keep a tiny rolling buffer so opening syllables aren't cut off
+        if (!(micMode === "no_interrupt" && aiIsSpeaking)) {
+          preSpeechBuffer.push(new Float32Array(rawData));
+          if (preSpeechBuffer.length > 4) {
+            preSpeechBuffer.shift();
+          }
+        }
+        // Send digital silence so server VAD silenceDurationMs keeps advancing cleanly
+        sendAudioChunkToWs(rawData, true);
+      }
+    }
+
     async function setupMicStream(mediaStream) {
       if (micSetupPromise) return micSetupPromise;
 
@@ -1214,6 +1404,11 @@
         }
 
         micSourceNode = audioContext.createMediaStreamSource(mediaStream);
+        micFilterNode = audioContext.createBiquadFilter();
+        micFilterNode.type = "highpass";
+        micFilterNode.frequency.value = 120;
+        micFilterNode.Q.value = 0.7;
+        micSourceNode.connect(micFilterNode);
 
         if (audioContext.audioWorklet) {
           try {
@@ -1247,8 +1442,8 @@
 
             micCaptureNode = new AudioWorkletNode(audioContext, "mic-chunk-processor");
             micCaptureNode.port.onmessage = (e) => processMicSamples(e.data);
-            micSourceNode.connect(micCaptureNode);
-            log("Mic capture active (AudioWorklet).");
+            micFilterNode.connect(micCaptureNode);
+            log("Mic capture active (High-Pass + Noise Gate + AudioWorklet).");
             return;
           } catch (err) {
             log("AudioWorklet fallback: " + err.message);
@@ -1262,11 +1457,11 @@
         micMuteGain = audioContext.createGain();
         micMuteGain.gain.value = 0;
 
-        micSourceNode.connect(processor);
+        micFilterNode.connect(processor);
         processor.connect(micMuteGain);
         micMuteGain.connect(audioContext.destination);
         micCaptureNode = processor;
-        log("Mic capture active (ScriptProcessor fallback).");
+        log("Mic capture active (High-Pass + Noise Gate + ScriptProcessor).");
       })();
 
       return micSetupPromise;
@@ -1447,6 +1642,9 @@
       stopAndClearAudioQueue();
       currentUserTranscript = "";
       currentTurnText = "";
+      isGateOpen = false;
+      consecutiveSpeechFrames = 0;
+      preSpeechBuffer = [];
 
       if (ws) {
         ws.close();
@@ -1455,6 +1653,10 @@
       if (micCaptureNode) {
         try { micCaptureNode.disconnect(); } catch (e) {}
         micCaptureNode = null;
+      }
+      if (micFilterNode) {
+        try { micFilterNode.disconnect(); } catch (e) {}
+        micFilterNode = null;
       }
       if (micSourceNode) {
         try { micSourceNode.disconnect(); } catch (e) {}
